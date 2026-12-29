@@ -1,7 +1,7 @@
-import type { ActivityId, Change, Entry, Outcome, State, SyncAnswer } from '@demo/shared';
+import { ACTIVITIES, type ActivityId, type Change, type Entry, type HoursChange, type Outcome, type Sheet, type State, type SyncAnswer } from '@demo/shared';
 import { ApiError } from '../api.ts';
 import { FieldDb, type Queued } from './db.ts';
-import { isHours, view } from './view.ts';
+import { isHours, minutesOf, view, type QueuedHours } from './view.ts';
 
 export type SyncResult = 'ok' | 'offline' | 'signed_out' | 'server';
 const JOURNAL = 12;
@@ -17,6 +17,8 @@ export class Field {
   constructor(
     readonly name: string,
     private readonly send: (changes: Change[]) => Promise<SyncAnswer>,
+    /** False when the device already knows it has no connection. */
+    private readonly reachable: () => boolean = () => true,
   ) {
     this.db = new FieldDb(name);
   }
@@ -26,26 +28,36 @@ export class Field {
     const { db } = this;
     await db.transaction('rw', db.sheets, db.queue, async () => {
       const sheet = await db.sheets.get(sheetId);
-      const known = sheet?.entries.find((e) => e.personId === personId && e.activityId === activityId);
-      const earlier = (await db.queue.where({ sheetId }).sortBy('seq')).filter((q) => isHours(q) && q.change.personId === personId && q.change.activityId === activityId);
-      const last = earlier.at(-1);
-      if (!sheet || last?.state === 'conflict') return;
-      const change = { kind: 'hours' as const, id: crypto.randomUUID(), sheetId, personId, activityId, minutes, base: known?.version ?? 0, settled: false, typedAt: new Date().toISOString() };
-      if (!last) {
-        if (minutes !== (known?.minutes ?? 0)) await this.enqueue(change);
-        return;
-      }
-      if (!isHours(last)) return;
-      // The base stays: it's the version the person saw when they started typing.
-      const next = { ...change, base: last.change.base };
-      if (last.tried) return void (await this.enqueue(next));
-      if (earlier.length === 1 && minutes === (known?.minutes ?? 0) && last.change.base === (known?.version ?? 0)) return void (await db.queue.delete(last.seq));
-      await db.queue.put({ seq: last.seq, id: next.id, sheetId, change: next, state: 'waiting', tried: false });
+      const day = await this.dayOf(sheetId, personId);
+      // A day in conflict is settled first.
+      if (!sheet || day.some((q) => q.state === 'conflict')) return;
+      await this.write(sheet, day.filter((q) => q.change.activityId === activityId), { personId, activityId, minutes });
+      const seen = minutesOf(view(sheet, await db.queue.where({ sheetId }).toArray()), personId);
+      await db.queue.bulkUpdate((await this.dayOf(sheetId, personId)).map((q) => ({ key: q.seq, changes: { seen } })));
     });
   }
 
-  private enqueue(change: Change) {
-    return this.db.queue.add({ id: change.id, sheetId: change.sheetId, change, state: 'waiting', tried: false });
+  /** What is queued for one person's day. */
+  private async dayOf(sheetId: string, personId: string) {
+    return (await this.db.queue.where({ sheetId }).sortBy('seq')).filter(isHours).filter((q) => q.change.personId === personId);
+  }
+
+  private async write(sheet: Sheet, earlier: QueuedHours[], typed: { personId: string; activityId: ActivityId; minutes: number }) {
+    const { db } = this;
+    const known = sheet.entries.find((e) => e.personId === typed.personId && e.activityId === typed.activityId);
+    const now = { minutes: known?.minutes ?? 0, version: known?.version ?? 0 };
+    const last = earlier.at(-1);
+    // The base stays: it's the version the person saw when they started typing.
+    const change: HoursChange = { kind: 'hours', id: crypto.randomUUID(), sheetId: sheet.id, ...typed, base: last?.change.base ?? now.version, settled: false, typedAt: new Date().toISOString() };
+    const undone = typed.minutes === now.minutes && change.base === now.version;
+    if (last && !last.tried) {
+      if (earlier.length === 1 && undone) await db.queue.delete(last.seq);
+      else await db.queue.put({ seq: last.seq, id: change.id, sheetId: sheet.id, change, state: 'waiting', tried: false });
+    } else if (last || !undone) await this.enqueue(change);
+  }
+
+  private enqueue(change: Change, seen?: Queued['seen']) {
+    return this.db.queue.add({ id: change.id, sheetId: change.sheetId, change, state: 'waiting', tried: false, ...(seen && { seen }) });
   }
 
   async sendSheet(sheetId: string) {
@@ -68,17 +80,23 @@ export class Field {
     await this.db.queue.where({ seq }).filter((q) => q.state === 'rejected').delete();
   }
 
-  /** The person compared both versions of someone's hours and chose one. */
+  /** The person compared both versions of someone's day and chose one. */
   async settle(sheetId: string, personId: string, choice: 'mine' | 'office') {
     const { db } = this;
     await this.running;
-    await db.transaction('rw', db.queue, async () => {
-      const theirs = (await db.queue.where({ sheetId }).toArray()).filter(isHours).filter((q) => q.change.personId === personId);
-      if (choice === 'office') return void (await db.queue.bulkDelete(theirs.map((q) => q.seq)));
-      for (const q of theirs) {
-        if (q.state !== 'conflict') continue;
-        const change = { ...q.change, id: crypto.randomUUID(), base: q.theirs!.version, settled: true, typedAt: new Date().toISOString() };
-        await db.queue.put({ seq: q.seq, id: change.id, sheetId, change, state: 'waiting', tried: false });
+    await db.transaction('rw', db.sheets, db.queue, async () => {
+      const sheet = await db.sheets.get(sheetId);
+      const day = await this.dayOf(sheetId, personId);
+      const seen = day.at(-1)?.seen;
+      await db.queue.bulkDelete(day.map((q) => q.seq));
+      if (choice === 'office' || !sheet || !seen) return;
+      // Mine is the whole day, so what the office added goes back too.
+      const typedAt = new Date().toISOString();
+      for (const activityId of ACTIVITIES) {
+        const known = sheet.entries.find((e) => e.personId === personId && e.activityId === activityId);
+        const minutes = seen[activityId];
+        if (minutes === (known?.minutes ?? 0)) continue;
+        await this.enqueue({ kind: 'hours', id: crypto.randomUUID(), sheetId, personId, activityId, minutes, base: known?.version ?? 0, settled: true, typedAt }, seen);
       }
     });
   }
@@ -127,10 +145,12 @@ export class Field {
   }
 
   private async run(): Promise<SyncResult> {
+    let batch: Queued[] = [];
     try {
-      let batch: Queued[];
       do {
         this.again = false;
+        // Nothing leaves, so nothing is marked as gone and it can all still be changed.
+        if (!this.reachable()) return 'offline';
         batch = await this.next();
         const { outcomes, state } = await this.send(batch.map((q) => q.change));
         await this.settleOutcomes(outcomes);
@@ -139,6 +159,8 @@ export class Field {
       return 'ok';
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
+      // The server answered that it won't listen without a session, so these didn't arrive either.
+      if (e.code === 'signed_out') await this.db.queue.bulkUpdate(batch.filter((q) => !q.tried).map((q) => ({ key: q.seq, changes: { tried: false } })));
       return e.code === 'offline' || e.code === 'signed_out' ? e.code : 'server';
     }
   }
@@ -151,14 +173,17 @@ export class Field {
     for (const q of queue) {
       if (q.state !== 'waiting') continue;
       if (isHours(q)) {
-        if (queue.some((o) => o.seq < q.seq && sameEntry(o, q))) later.add(q.sheetId);
+        const { sheetId, personId } = q.change;
+        const stuck = queue.some((o) => isHours(o) && o.state === 'conflict' && o.sheetId === sheetId && o.change.personId === personId);
+        if (stuck || queue.some((o) => o.seq < q.seq && sameEntry(o, q))) later.add(q.sheetId);
         else picked.push(q);
       } else {
         const sheet = sheets.find((s) => s.id === q.sheetId);
         if (q.tried || (!later.has(q.sheetId) && (!sheet || view(sheet, queue).sending === 'waiting'))) picked.push(q);
       }
     }
-    return picked;
+    // A sheet goes after its hours, even if it was sent before the last ones were typed.
+    return [...picked.filter(isHours), ...picked.filter((q) => !isHours(q))];
   }
 
   /** Marks them before they leave: from here on nobody knows whether they arrived until the server says so. */
@@ -192,7 +217,7 @@ export class Field {
         const last = followers.at(-1) ?? q;
         const stopped = 'theirs' in o ? { state: 'conflict' as const, theirs: o.theirs } : { state: 'rejected' as const, reason: o.reason };
         await db.queue.bulkDelete(followers.map((f) => f.seq));
-        await db.queue.put({ seq: q.seq, id: q.id, sheetId: q.sheetId, change: { ...last.change, id: q.id }, tried: false, ...stopped });
+        await db.queue.put({ seq: q.seq, id: q.id, sheetId: q.sheetId, change: { ...last.change, id: q.id }, tried: false, ...(last.seen && { seen: last.seen }), ...stopped });
       }
       const old = await db.journal.orderBy('seq').reverse().offset(JOURNAL).primaryKeys();
       await db.journal.bulkDelete(old);

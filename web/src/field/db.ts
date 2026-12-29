@@ -1,4 +1,4 @@
-import type { Change, Entry, Refusal, Sheet } from '@demo/shared';
+import type { ActivityId, Change, Entry, Refusal, Sheet } from '@demo/shared';
 import Dexie, { type EntityTable } from 'dexie';
 
 /** A change that hasn't been confirmed by the server. */
@@ -11,6 +11,8 @@ export interface Queued {
   state: 'waiting' | 'conflict' | 'rejected';
   /** It left the device at least once, so the server may already have it. It can't be edited any more, only repeated. */
   tried: boolean;
+  /** The person's whole day as it looked here when it was typed. In a conflict, this is "mine". */
+  seen?: Record<ActivityId, number>;
   theirs?: Entry;
   reason?: Refusal;
 }

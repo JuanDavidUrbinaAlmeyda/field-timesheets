@@ -31,7 +31,7 @@ export type Outcome =
   | { id: string; outcome: 'saved' | 'repeated'; version: number }
   /** Someone else changed the same entry first. */
   | { id: string; outcome: 'conflict'; theirs: Entry }
-  /** A sheet that waits for one of its entries. */
+  /** It waits for a conflict: a sheet for its entries, or an entry for the same person's others. */
   | { id: string; outcome: 'held' }
   | { id: string; outcome: 'rejected'; reason: Refusal };
 

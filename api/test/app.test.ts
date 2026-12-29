@@ -4,13 +4,14 @@ import { eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.ts';
 import { seedPeople } from '../src/auth.ts';
-import { openEmbedded, type Db } from '../src/db.ts';
+import type { Db } from '../src/db.ts';
 import { sandboxes, sessions, users } from '../src/schema.ts';
+import { openTestDatabase } from './database.ts';
 
 let db: Db;
 let close: () => Promise<void>;
 beforeAll(async () => {
-  ({ db, close } = await openEmbedded());
+  ({ db, close } = await openTestDatabase());
   await seedPeople(db);
 });
 afterAll(() => close());
@@ -112,7 +113,15 @@ describe('syncing', () => {
     expect((await v.sync(hours(v.today.id, 'rosa', 'concrete', 300))).outcomes).toMatchObject([{ outcome: 'saved', version: 1 }]);
   });
 
-  it('doesn’t let one entry block another', async () => {
+  it('holds the rest of the same person’s day, whatever the order', async () => {
+    const v = await visitor();
+    await v.office('rosa', 'concrete', 240);
+    const { outcomes, state } = await v.sync(hours(v.today.id, 'rosa', 'formwork', 240), hours(v.today.id, 'rosa', 'concrete', 240));
+    expect(outcomes.map((o) => o.outcome)).toEqual(['held', 'conflict']);
+    expect(entry(state, 'rosa', 'formwork')).toBeUndefined();
+  });
+
+  it('doesn’t let one person block another', async () => {
     const v = await visitor();
     await v.office('rosa', 'concrete', 300);
     const { outcomes } = await v.sync(hours(v.today.id, 'rosa', 'concrete', 300), hours(v.today.id, 'luis', 'rebar', 510));

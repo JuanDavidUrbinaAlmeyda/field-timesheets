@@ -26,6 +26,9 @@ export const signal = {
   },
 };
 
+/** Whether there's any point in trying. The browser only knows for sure when there's no network at all. */
+export const reachable = () => on && navigator.onLine;
+
 const subscribe = (listener: () => void) => {
   listeners.add(listener);
   return () => void listeners.delete(listener);

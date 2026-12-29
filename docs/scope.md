@@ -35,7 +35,7 @@ Native Android and iOS apps, a real time clock connection, payroll and overtime 
 ## Decisions
 
 - **A person settles a conflict, not the clock.** Every entry has a version number. If the server's version moved since the device last saw it, the change stops and asks. "The last one wins" is less work, but it erases someone's correction without telling anyone.
-- **Only the same entry can conflict.** An entry is one person, one day and one activity. Two people working on different entries of the same sheet never block each other.
+- **Only the same entry can conflict.** An entry is one person, one day and one activity. Two people working on the hours of different crew members never block each other. While building it, one thing changed: the rest of that person's day now waits with the entry, so the choice is between two whole days that add up.
 - **Repeating is safe.** The server remembers the ID of each change, so a retry after a dropped connection can't count the hours twice.
 - **Sending waits its turn.** A sheet sent without a signal goes up after its entries, and stays on hold while one of them is in conflict.
 - **Nothing is thrown away quietly.** If the session ends while offline, the queue stays and the app asks to sign in again. Signing out with unsent changes gives a warning first.

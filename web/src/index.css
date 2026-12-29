@@ -1,0 +1,54 @@
+@import 'tailwindcss';
+@import './plano/plano.css';
+
+/* Each activity has the color of its material, and its code next to it, so color is never the only clue. */
+:root {
+  --concrete: #5b6771;
+  --formwork: #dba765;
+  --rebar: #8f4a08;
+  --electrical: #2b6491;
+  --cleanup: #c8d1d7;
+  --on-concrete: #ffffff;
+  --on-formwork: #15191d;
+  --on-rebar: #ffffff;
+  --on-electrical: #ffffff;
+  --on-cleanup: #15191d;
+}
+[data-mode='dark'] {
+  --concrete: #93a0ab;
+  --formwork: #e0b37a;
+  --rebar: #d9792f;
+  --electrical: #6fa8d6;
+  --cleanup: #59656f;
+  --on-concrete: #101316;
+  --on-formwork: #101316;
+  --on-rebar: #101316;
+  --on-electrical: #101316;
+  --on-cleanup: #ffffff;
+}
+
+/* The demo bar sits above the app on a desk, and the app gives it the room. */
+@media (width >= 64rem) {
+  :root:has([data-demo-bar]) {
+    --above: 3.5rem;
+  }
+}
+
+/* Hours without an activity, hatched like an empty area on a plan. */
+@utility hatched {
+  background-image: repeating-linear-gradient(135deg, var(--color-line-strong) 0 1px, transparent 1px 7px);
+}
+
+/* The signal reaches out from the mast, once. */
+@utility reach {
+  transform-box: view-box;
+  transform-origin: 250px 520px;
+  animation: reach 1100ms var(--ease-settle) backwards;
+}
+
+@keyframes reach {
+  from {
+    opacity: 0;
+    transform: scale(0.4);
+  }
+}

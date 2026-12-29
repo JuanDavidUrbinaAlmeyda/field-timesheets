@@ -103,7 +103,7 @@ async function writeEntry(tx: Tx, sheet: SheetRow, change: { personId: string; a
   return row!.version;
 }
 
-async function applyHours(tx: Tx, visitor: Visitor, sheet: SheetRow, change: HoursChange): Promise<Outcome> {
+async function applyHours(tx: Tx, visitor: Visitor, sheet: SheetRow, change: HoursChange, stuck: boolean): Promise<Outcome> {
   const { id, base, minutes } = change;
   if (sheet.status !== 'open') return { id, outcome: 'rejected', reason: 'closed' };
   if (!sheet.people.some((p) => p.id === change.personId)) return { id, outcome: 'rejected', reason: 'not_found' };
@@ -114,6 +114,7 @@ async function applyHours(tx: Tx, visitor: Visitor, sheet: SheetRow, change: Hou
     const { sheetId: _, ...theirs } = current ?? { sheetId: '', personId: change.personId, activityId: change.activityId, minutes: 0, version: 0, by: '' };
     return { id, outcome: 'conflict', theirs };
   }
+  if (stuck) return { id, outcome: 'held' };
   return { id, outcome: 'saved', version: await writeEntry(tx, sheet, change, current?.minutes ?? 0, visitor.user.name, { settled: change.settled, typedAt: new Date(change.typedAt) }) };
 }
 
@@ -126,13 +127,31 @@ async function applySend(tx: Tx, visitor: Visitor, sheet: SheetRow, change: Chan
   return { id, outcome: 'saved', version: 0 };
 }
 
+const dayOf = (c: HoursChange) => `${c.sheetId} ${c.personId}`;
+
+/** Whose day has a conflict in this batch. The rest of that day waits with it, so the person chooses between two whole days and not a mix of both. */
+async function daysInConflict(db: Db, visitor: Visitor, list: Change[]) {
+  const hours = list.filter((c) => c.kind === 'hours');
+  if (hours.length < 2) return new Set<string>();
+  const [known, done] = await Promise.all([
+    db.select().from(entries).where(inArray(entries.sheetId, hours.map((c) => c.sheetId))),
+    db.select({ id: changes.id }).from(changes).where(and(eq(changes.sandboxId, visitor.sandboxId), inArray(changes.id, hours.map((c) => c.id)))),
+  ]);
+  const clash = (c: HoursChange) => {
+    const current = known.find((e) => e.sheetId === c.sheetId && e.personId === c.personId && e.activityId === c.activityId);
+    return (current?.version ?? 0) !== c.base && current?.minutes !== c.minutes && !done.some((d) => d.id === c.id);
+  };
+  return new Set(hours.filter(clash).map(dayOf));
+}
+
 /**
- * Changes go one by one, each in its own transaction: a conflict stops that change and nothing else.
+ * Changes go one by one, each in its own transaction: a conflict stops that person's day and nobody else's.
  * The ID is stored in the same transaction as its effect, so either both happened or neither did.
  */
 export async function sync(db: Db, visitor: Visitor, list: Change[]): Promise<Outcome[]> {
   const outcomes: Outcome[] = [];
   const unfinished = new Set<string>();
+  const stuck = await daysInConflict(db, visitor, list);
   for (const change of list) {
     if (change.kind === 'send' && unfinished.has(change.sheetId)) {
       outcomes.push({ id: change.id, outcome: 'held' });
@@ -143,7 +162,7 @@ export async function sync(db: Db, visitor: Visitor, list: Change[]): Promise<Ou
       if (!sheet) return { id: change.id, outcome: 'rejected', reason: 'not_found' };
       const [done] = await tx.select().from(changes).where(and(eq(changes.sandboxId, visitor.sandboxId), eq(changes.id, change.id)));
       if (done) return { id: change.id, outcome: 'repeated', version: done.version };
-      const result = change.kind === 'hours' ? await applyHours(tx, visitor, sheet, change) : await applySend(tx, visitor, sheet, change);
+      const result = change.kind === 'hours' ? await applyHours(tx, visitor, sheet, change, stuck.has(dayOf(change))) : await applySend(tx, visitor, sheet, change);
       if (result.outcome === 'saved') await tx.insert(changes).values({ sandboxId: visitor.sandboxId, id: change.id, version: result.version });
       return result;
     });

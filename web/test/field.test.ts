@@ -4,8 +4,9 @@ import { sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../../api/src/app.ts';
 import { seedPeople } from '../../api/src/auth.ts';
-import { openEmbedded, type Db } from '../../api/src/db.ts';
+import type { Db } from '../../api/src/db.ts';
 import { sessions } from '../../api/src/schema.ts';
+import { openTestDatabase } from '../../api/test/database.ts';
 import { ApiError } from '../src/api.ts';
 import { Field } from '../src/field/field.ts';
 import { view } from '../src/field/view.ts';
@@ -13,7 +14,7 @@ import { view } from '../src/field/view.ts';
 let db: Db;
 let close: () => Promise<void>;
 beforeAll(async () => {
-  ({ db, close } = await openEmbedded());
+  ({ db, close } = await openTestDatabase());
   await seedPeople(db);
 });
 afterAll(() => close());
@@ -30,14 +31,14 @@ async function phone() {
     if (response.statusCode !== 200) throw new ApiError(response.json().code);
     return response.json() as T;
   };
-  const link = { up: true, loseAnswer: false, batches: [] as Change[][] };
+  const link = { up: true, reachable: true, loseAnswer: false, batches: [] as Change[][] };
   const field = new Field(`phone-${devices}`, async (changes) => {
     if (!link.up) throw new ApiError('offline');
     link.batches.push(changes);
     const answer = await post<SyncAnswer>('/sync', { changes });
     if (link.loseAnswer) throw new ApiError('offline');
     return answer;
-  });
+  }, () => link.reachable);
   const signIn = () => post<State>('/sign-in', { email: 'marco@northvale.example', password: DEMO_PASSWORD });
   const state = await signIn();
   await field.adopt(state);
@@ -84,6 +85,26 @@ describe('without a signal', () => {
     expect(p.link.batches).toHaveLength(1);
     expect(p.link.batches[0]).toMatchObject([{ kind: 'hours', minutes: 300, base: 0 }]);
     expect(await p.field.db.queue.count()).toBe(0);
+  });
+
+  it('doesn’t count a change as gone when there was nothing to send it through', async () => {
+    const p = await phone();
+    p.link.reachable = false;
+    await p.fill();
+    await p.field.sendSheet(p.id);
+    expect(await p.field.sync()).toBe('offline');
+    expect(p.link.batches).toHaveLength(0);
+    expect((await p.field.db.queue.toArray()).filter((q) => q.tried)).toEqual([]);
+    await p.field.takeBack(p.id);
+    expect((await p.look()).sending).toBeUndefined();
+  });
+
+  it('doesn’t count a change as gone when the server refused to listen', async () => {
+    const p = await phone();
+    await p.post('/sign-out');
+    await p.set('rosa', 'concrete', 5);
+    expect(await p.field.sync()).toBe('signed_out');
+    expect((await p.field.db.queue.toArray()).map((q) => q.tried)).toEqual([false]);
   });
 
   it('forgets a change that was undone', async () => {
@@ -201,6 +222,52 @@ describe('a conflict', () => {
     expect(sheet.status).toBe('sent');
     expect(sheet.entries.find((e) => e.personId === 'rosa' && e.activityId === 'concrete')!.minutes).toBe(p.theirs('concrete'));
     expect(await p.field.db.queue.count()).toBe(0);
+  });
+
+  /** The typical visit: one tap gives Rosa her whole day, and the office splits it in two. */
+  async function oneTap() {
+    const p = await phone();
+    p.link.up = false;
+    await p.set('rosa', 'concrete', 8);
+    await p.set('luis', 'rebar', 8.5);
+    await p.field.sendSheet(p.id);
+    await p.office('rosa', 'concrete', 8);
+    p.link.up = true;
+    await p.field.sync();
+    return p;
+  }
+  const rosa = (sheet: { entries: { personId: string; activityId: string; minutes: number }[] }) =>
+    Object.fromEntries(sheet.entries.filter((e) => e.personId === 'rosa' && e.minutes).map((e) => [e.activityId, e.minutes]));
+
+  it('shows mine as I saw it, without what the office added', async () => {
+    const p = await oneTap();
+    const mine = await p.person('rosa');
+    expect([mine.gap, mine.hours.concrete.minutes, mine.hours.cleanup.minutes]).toEqual([0, 480, 0]);
+  });
+
+  it('settled with mine: what the office added goes away too', async () => {
+    const p = await oneTap();
+    await p.field.settle(p.id, 'rosa', 'mine');
+    await p.field.sync();
+    const sheet = await p.server();
+    expect(rosa(sheet)).toEqual({ concrete: 480 });
+    expect(sheet.status).toBe('sent');
+  });
+
+  it('holds the rest of that person’s day, so each choice is a whole day', async () => {
+    const p = await phone();
+    p.link.up = false;
+    await p.set('rosa', 'formwork', 4);
+    await p.set('rosa', 'concrete', 4);
+    await p.office('rosa', 'concrete', 4);
+    p.link.up = true;
+    await p.field.sync();
+    expect(rosa(await p.server())).not.toHaveProperty('formwork');
+    expect((await p.person('rosa')).gap).toBe(0);
+    await p.field.settle(p.id, 'rosa', 'office');
+    await p.field.sync();
+    expect((await p.person('rosa')).gap).toBe(0);
+    expect(rosa(await p.server())).not.toHaveProperty('formwork');
   });
 
   it('asks again if the office changes it once more before the choice arrives', async () => {
